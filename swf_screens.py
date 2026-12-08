@@ -31,7 +31,11 @@ SITE_PATH = "/sites/EmployeeLifecycleHub"
 LIFECYCLE_LIST_ID = "11BA186C-402C-42D4-8588-381EBF5D73BE"
 EMPLOYEES_LIST_ID = "C5CAF3AD-DEB3-4C6A-9400-685EAE0FE39A"
 
-YOUTUBE_URL = os.environ.get("SWF_YOUTUBE_URL", "https://www.youtube.com/tv")  # replace with your channel
+# CNBC on YouTube TV
+YOUTUBE_URL = os.environ.get(
+    "SWF_YOUTUBE_URL",
+    "https://tv.youtube.com/watch/I-7YWn-wtFA?pli=1&noapp=1&vp=0gEEEgIwAQ%3D%3D",
+)
 IMAGE_CACHE_DIR = Path("/tmp/swf-screens")
 IMAGE_CACHE_DIR.mkdir(exist_ok=True)
 
@@ -114,6 +118,7 @@ def show_youtube(url: str):
             "--disable-infobars",
             "--noerrdialogs",
             "--disable-session-crashed-bubble",
+            "--start-fullscreen",
             url,
         ],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -147,9 +152,15 @@ root.mainloop()
 
 
 def download_image_placeholder(token: str, site_id: str, employee_id: str) -> Path | None:
-    """Placeholder – replace with real logic once the image field is known."""
-    # TODO: query employee record for image filename / URL and download from
-    # Shared Documents/Profile-Photos
+    """Placeholder – replace with real logic once the image field is known.
+
+    Recommended SharePoint field type on Employees list:
+    - Single line of text (internal name e.g. ProfilePhotoFileName)
+    - Store just the filename (e.g. "jane-doe.jpg") that exists in
+      Shared Documents/Profile-Photos
+    - Then download via Graph drive item by path.
+    """
+    # TODO: query employee record for ProfilePhotoFileName and download
     print(f"[INFO] Image selection for employee {employee_id} not yet implemented")
     return None
 
