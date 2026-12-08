@@ -1,0 +1,16 @@
+[Unit]
+Description=SWF Screens signage controller
+After=graphical-session.target
+
+[Service]
+Type=simple
+# Set these in the unit or via environment file
+# Environment=SWF_TENANT_ID=
+# Environment=SWF_CLIENT_ID=
+# Environment=SWF_CLIENT_SECRET=
+ExecStart=/usr/bin/python3 %h/swf-screens/swf_screens.py
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
