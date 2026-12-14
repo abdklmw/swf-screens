@@ -148,13 +148,16 @@ def build_marquee_text(slides: list) -> str:
     parts = []
     for s in slides:
         name = s.get("displayName", "Unknown")
-        vtype = (s.get("visitType") or "").lower()
-        if "launch" in vtype:
-            label = "Launch Pad"
-        elif "show" in vtype:
-            label = "Show"
-        else:
-            label = vtype.title() or "Event"
+        # Prefer the explicit label from the API
+        label = s.get("visitTypeLabel")
+        if not label:
+            vtype = (s.get("visitType") or "").lower()
+            if "launch" in vtype:
+                label = "Launchpad"
+            elif "show" in vtype:
+                label = "The Show"
+            else:
+                label = vtype.title() or "Event"
         parts.append(f"{label} for {name}")
     if not parts:
         return ""
