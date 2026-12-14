@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
 SWF-Screens digital signage controller
-- Queries Lifecycle Events list once per day
-- Displays employee image if today has an event
-- Otherwise plays YouTube channel; adds marquee if tomorrow has an event
+1. Query API for today → slideshow if slides exist (then stop)
+2. Else query API for tomorrow → marquee if slides exist
+3. Display CNBC YouTube (under marquee if present)
 """
 
 import os
-import sys
-import json
 import time
 import subprocess
 import datetime
@@ -16,89 +14,66 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import requests
-from msal import ConfidentialClientApplication
 
 # ---------------------------------------------------------------------------
-# Configuration (set via environment variables or edit here)
+# Configuration
 # ---------------------------------------------------------------------------
-TENANT_ID = os.environ.get("SWF_TENANT_ID", "")
-CLIENT_ID = os.environ.get("SWF_CLIENT_ID", "")
-CLIENT_SECRET = os.environ.get("SWF_CLIENT_SECRET", "")
-
-SITE_HOST = "southwestfundinglp.sharepoint.com"
-SITE_PATH = "/sites/EmployeeLifecycleHub"
-
-LIFECYCLE_LIST_ID = "11BA186C-402C-42D4-8588-381EBF5D73BE"
-EMPLOYEES_LIST_ID = "C5CAF3AD-DEB3-4C6A-9400-685EAE0FE39A"
-
-# CNBC on YouTube TV
 YOUTUBE_URL = os.environ.get(
     "SWF_YOUTUBE_URL",
     "https://tv.youtube.com/watch/I-7YWn-wtFA?pli=1&noapp=1&vp=0gEEEgIwAQ%3D%3D",
 )
+
+API_BASE = os.environ.get("SWF_API_BASE", "https://swflaunch.com/api/v1")
+API_KEY = os.environ.get("SWF_API_KEY", "")
+API_SLIDESHOW_PATH = os.environ.get("SWF_API_SLIDESHOW_PATH", "/slideshow")
+
 IMAGE_CACHE_DIR = Path("/tmp/swf-screens")
 IMAGE_CACHE_DIR.mkdir(exist_ok=True)
 
 # ---------------------------------------------------------------------------
-# Microsoft Graph helpers
+# API
 # ---------------------------------------------------------------------------
-def get_access_token() -> str:
-    app = ConfidentialClientApplication(
-        CLIENT_ID,
-        authority=f"https://login.microsoftonline.com/{TENANT_ID}",
-        client_credential=CLIENT_SECRET,
-    )
-    result = app.acquire_token_for_client(scopes=["https://graph.microsoft.com/.default"])
-    if "access_token" not in result:
-        raise RuntimeError(f"Auth failed: {result.get('error_description')}")
-    return result["access_token"]
-
-
-def graph_get(token: str, url: str) -> dict:
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    resp = requests.get(url, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
-
-
-def get_site_id(token: str) -> str:
-    url = f"https://graph.microsoft.com/v1.0/sites/{SITE_HOST}:{SITE_PATH}"
-    data = graph_get(token, url)
-    return data["id"]
-
-
-def get_employee_fullname(token: str, site_id: str, employee_lookup_id: str) -> str:
-    if not employee_lookup_id:
-        return "Unknown"
-    url = (
-        f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{EMPLOYEES_LIST_ID}"
-        f"/items/{employee_lookup_id}?$expand=fields($select=FullName)"
-    )
+def fetch_slideshow(for_date: date) -> dict | None:
+    if not API_KEY:
+        print("No SWF_API_KEY set", flush=True)
+        return None
+    url = f"{API_BASE}{API_SLIDESHOW_PATH}?date={for_date.isoformat()}"
+    headers = {"X-API-Key": API_KEY, "Accept": "application/json"}
     try:
-        data = graph_get(token, url)
-        return data.get("fields", {}).get("FullName", "Unknown")
-    except Exception:
-        return "Unknown"
+        resp = requests.get(url, headers=headers, timeout=20)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as e:
+        print(f"API error for {for_date}: {e}", flush=True)
+        return None
 
-
-def fetch_lifecycle_events(token: str, site_id: str) -> list:
-    # Fetch recent items and filter client-side (safer than date filters on non-indexed columns)
-    url = (
-        f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{LIFECYCLE_LIST_ID}/items"
-        f"?$expand=fields($select=LaunchPadDate,ShowDate,EmployeeLookupId)&$top=200"
+def get_slides(for_date: date) -> list:
+    data = fetch_slideshow(for_date)
+    if not data or not data.get("slideshow", {}).get("slides"):
+        return []
+    return sorted(
+        data["slideshow"]["slides"],
+        key=lambda s: s.get("displayOrder", 999)
     )
-    data = graph_get(token, url)
-    return data.get("value", [])
 
+def download_graphic(url: str, dest: Path) -> bool:
+    try:
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        dest.write_bytes(resp.content)
+        return True
+    except Exception as e:
+        print(f"Download failed {url}: {e}", flush=True)
+        return False
 
 # ---------------------------------------------------------------------------
-# Display helpers
+# Display
 # ---------------------------------------------------------------------------
 def stop_display_processes():
     subprocess.run(["pkill", "-f", "feh"], stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-f", "google-chrome"], stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-f", "chromium"], stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-f", "swf_marquee"], stderr=subprocess.DEVNULL)
-
 
 def show_image(image_path: Path):
     stop_display_processes()
@@ -107,26 +82,28 @@ def show_image(image_path: Path):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
 
-
 def show_youtube(url: str):
     stop_display_processes()
-    # Chromium kiosk mode
     subprocess.Popen(
         [
-            "chromium-browser",
+            "google-chrome",
             "--kiosk",
             "--disable-infobars",
             "--noerrdialogs",
             "--disable-session-crashed-bubble",
             "--start-fullscreen",
+            "--autoplay-policy=no-user-gesture-required",
+            "--disable-features=PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies",
+            "--no-first-run",
+            "--disable-translate",
+            "--disable-background-networking",
+            "--disable-sync",
             url,
         ],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
 
-
 def show_marquee(text: str):
-    """Simple always-on-top marquee using a tiny Tkinter window."""
     marquee_script = f'''
 import tkinter as tk
 root = tk.Tk()
@@ -134,7 +111,7 @@ root.title("SWF Marquee")
 root.overrideredirect(True)
 root.attributes("-topmost", True)
 root.configure(bg="black")
-root.geometry("1920x60+0+0")  # adjust width to your screen
+root.geometry("1920x60+0+0")
 label = tk.Label(root, text="{text}", fg="white", bg="black", font=("Sans", 24, "bold"))
 label.pack(fill="both", expand=True)
 def scroll():
@@ -150,83 +127,75 @@ root.mainloop()
     script_path.write_text(marquee_script)
     subprocess.Popen(["python3", str(script_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+def run_slideshow(slides: list):
+    print(f"Starting slideshow with {len(slides)} slide(s)", flush=True)
+    while True:
+        for slide in slides:
+            graphic_url = slide.get("graphicUrl")
+            duration = int(slide.get("durationSeconds") or 10)
+            name = slide.get("displayName", "Unknown")
+            if not graphic_url:
+                continue
+            local_path = IMAGE_CACHE_DIR / f"{slide.get('slideId', 'slide')}.png"
+            if download_graphic(graphic_url, local_path):
+                print(f"Showing {name} for {duration}s", flush=True)
+                show_image(local_path)
+                time.sleep(duration)
+            else:
+                time.sleep(2)
 
-def download_image_placeholder(token: str, site_id: str, employee_id: str) -> Path | None:
-    """Placeholder – replace with real logic once the image field is known.
-
-    Recommended SharePoint field type on Employees list:
-    - Single line of text (internal name e.g. ProfilePhotoFileName)
-    - Store just the filename (e.g. "jane-doe.jpg") that exists in
-      Shared Documents/Profile-Photos
-    - Then download via Graph drive item by path.
-    """
-    # TODO: query employee record for ProfilePhotoFileName and download
-    print(f"[INFO] Image selection for employee {employee_id} not yet implemented")
-    return None
-
+def build_marquee_text(slides: list) -> str:
+    parts = []
+    for s in slides:
+        name = s.get("displayName", "Unknown")
+        # Prefer the explicit label from the API
+        label = s.get("visitTypeLabel")
+        if not label:
+            vtype = (s.get("visitType") or "").lower()
+            if "launch" in vtype:
+                label = "Launchpad"
+            elif "show" in vtype:
+                label = "The Show"
+            else:
+                label = vtype.title() or "Event"
+        parts.append(f"{label} for {name}")
+    if not parts:
+        return ""
+    return "Tomorrow: " + "; ".join(parts) + " — dress to impress!"
 
 # ---------------------------------------------------------------------------
-# Main logic
+# Main
 # ---------------------------------------------------------------------------
 def main():
-    if not all([TENANT_ID, CLIENT_ID, CLIENT_SECRET]):
-        print("Missing SWF_TENANT_ID / SWF_CLIENT_ID / SWF_CLIENT_SECRET environment variables", file=sys.stderr)
-        sys.exit(1)
+    print(f"[{datetime.datetime.now()}] Starting SWF-Screens", flush=True)
 
-    print(f"[{datetime.datetime.now()}] Starting SWF-Screens check")
-    token = get_access_token()
-    site_id = get_site_id(token)
-
-    items = fetch_lifecycle_events(token, site_id)
     today = date.today()
     tomorrow = today + timedelta(days=1)
 
-    today_events = []
-    tomorrow_events = []
+    # 1. Today
+    today_slides = get_slides(today)
+    if today_slides:
+        print(f"Today has {len(today_slides)} slide(s) – running slideshow", flush=True)
+        run_slideshow(today_slides)          # blocks forever
+        return
 
-    for item in items:
-        fields = item.get("fields", {})
-        emp_lookup = fields.get("EmployeeLookupId")
-        fullname = get_employee_fullname(token, site_id, emp_lookup) if emp_lookup else "Unknown"
+    # 2. Tomorrow marquee (only if no today)
+    tomorrow_slides = get_slides(tomorrow)
+    marquee_text = ""
+    if tomorrow_slides:
+        marquee_text = build_marquee_text(tomorrow_slides)
+        print(f"Tomorrow marquee: {marquee_text}", flush=True)
 
-        for field_name, event_type in (("LaunchPadDate", "Launch Pad"), ("ShowDate", "Show")):
-            raw = fields.get(field_name)
-            if not raw:
-                continue
-            try:
-                event_date = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).date()
-            except Exception:
-                continue
-            if event_date == today:
-                today_events.append({"type": event_type, "name": fullname, "employee_id": emp_lookup})
-            elif event_date == tomorrow:
-                tomorrow_events.append({"type": event_type, "name": fullname, "employee_id": emp_lookup})
-
+    # 3. YouTube (always when we reach here)
     stop_display_processes()
+    show_youtube(YOUTUBE_URL)
+    if marquee_text:
+        time.sleep(3)                        # let browser start
+        show_marquee(marquee_text)
 
-    if today_events:
-        event = today_events[0]
-        print(f"Today: {event['type']} for {event['name']}")
-        image_path = download_image_placeholder(token, site_id, event["employee_id"])
-        if image_path and image_path.exists():
-            show_image(image_path)
-        else:
-            # Fallback until image logic is finished
-            show_youtube(YOUTUBE_URL)
-    else:
-        show_youtube(YOUTUBE_URL)
-        if tomorrow_events:
-            event = tomorrow_events[0]
-            marquee = f"Tomorrow: {event['type']} for {event['name']}; dress to impress!"
-            print(marquee)
-            time.sleep(3)  # give browser a moment to start
-            show_marquee(marquee)
-
-    print(f"[{datetime.datetime.now()}] Display mode set. Sleeping until next run.")
-    # Keep the process alive so the display stays up (cron/systemd will restart daily)
+    print("Display set. Sleeping.", flush=True)
     while True:
         time.sleep(3600)
-
 
 if __name__ == "__main__":
     main()
